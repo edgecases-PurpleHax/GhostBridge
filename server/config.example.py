@@ -39,10 +39,10 @@ WEB_PORT = 8766
 AUTH_TOKEN = os.environ.get("GHOSTBRIDGE_AUTH_TOKEN") or None
 
 # --- allowed WebSocket origins (blocks cross-site WebSocket hijacking).
-#     None = accept any Origin (fine for local dev). For a public/proxied deploy,
-#     list the exact origin(s) the browser loads the page from, e.g.:
+#     Defaults to the local loopback origins so dev works out of the box.
+#     For a public/proxied deploy, set the exact origin the browser loads from:
 #       ALLOWED_ORIGINS = ["https://bridge.example.com"]
-ALLOWED_ORIGINS = None
+ALLOWED_ORIGINS = [f"http://127.0.0.1:{WEB_PORT}", f"http://localhost:{WEB_PORT}"]
 
 # --- behavior ---
 RECONNECT_DELAY = 5          # seconds between reconnect attempts

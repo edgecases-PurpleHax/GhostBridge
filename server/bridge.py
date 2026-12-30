@@ -38,14 +38,24 @@ def nick_of(prefix):
 
 
 def valid_target(s):
-    # a nick or channel name: non-empty, no whitespace/comma/control chars, no leading ':'
+    # a nick or channel name: non-empty, no whitespace/comma/control/surrogate, no leading ':'
     return bool(s) and not s.startswith(":") and all(
-        c not in " \r\n\0," and ord(c) >= 32 for c in s)
+        c not in " \r\n\0," and ord(c) >= 32 and not (0xD800 <= ord(c) <= 0xDFFF) for c in s)
 
 
 def sanitize_line(line):
     # an IRC line is a single CRLF-terminated line; strip any embedded terminators
     return line.replace("\r", "").replace("\n", "").replace("\0", "")
+
+
+def redact_outbound(line):
+    # never log outbound message bodies (covers NickServ/ChanServ creds and DM privacy)
+    up = line.upper()
+    if up.startswith("PRIVMSG ") or up.startswith("NOTICE "):
+        verb, _, rest = line.partition(" ")
+        target, _, _body = rest.partition(" ")
+        return f"{verb} {target} :<...>"
+    return line
 
 
 # ---------------- shared state ----------------
@@ -97,14 +107,21 @@ async def irc_connect(hub):
 
     async def sender():
         while True:
-            line = sanitize_line(await hub.outbox.get())
-            writer.write(f"{line}\r\n".encode("utf-8"))
-            await writer.drain()
+            raw = await hub.outbox.get()
+            try:
+                line = sanitize_line(raw)
+                data = f"{line}\r\n".encode("utf-8", "replace")
+            except Exception as e:                      # a single bad line must not kill sending
+                print(f"[send] dropped unencodable line: {e}")
+                continue
+            try:
+                writer.write(data)
+                await writer.drain()
+            except (ConnectionError, OSError) as e:      # end sender; read loop forces reconnect
+                print(f"[send] connection error: {e}")
+                return
             if config.VERBOSE:
-                shown = line
-                if shown.upper().startswith("PRIVMSG NICKSERV :IDENTIFY"):
-                    shown = "PRIVMSG NickServ :IDENTIFY ****"
-                print(f">> {shown}")
+                print(f">> {redact_outbound(line)}")
 
     send_task = asyncio.create_task(sender())
     await hub.outbox.put(f"NICK {config.NICK}")
@@ -112,6 +129,8 @@ async def irc_connect(hub):
 
     try:
         while True:
+            if send_task.done():                         # sender died (write error) -> reconnect
+                raise ConnectionError("sender task ended")
             raw = await reader.readline()
             if not raw:
                 raise ConnectionError("server closed the connection")
@@ -302,8 +321,9 @@ async def main():
         print(f"[info] AUTH_TOKEN not set (local dev); WebSocket is unauthenticated on {config.WEB_HOST}")
 
     origins = getattr(config, "ALLOWED_ORIGINS", None)
-    if origins:
-        print(f"[info] Origin allowlist: {origins}")
+    if not origins:   # never fall back to allow-any; default to local loopback origins
+        origins = [f"http://127.0.0.1:{config.WEB_PORT}", f"http://localhost:{config.WEB_PORT}"]
+    print(f"[info] Origin allowlist: {origins}")
 
     handler = lambda *a: ws_handler(a[0], hub)
     async with websockets.serve(handler, config.WEB_HOST, config.WEB_PORT,
