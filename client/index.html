@@ -1,0 +1,246 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>GhostBridge</title>
+<style>
+  :root { --accent:#9146FF; }
+  * { box-sizing:border-box; }
+  body { background:#0e0e12; color:#e7e7ea; font:14px/1.55 ui-monospace,Consolas,Menlo,monospace;
+         margin:0; height:100vh; display:flex; flex-direction:column; }
+  header { padding:10px 14px; background:#17171f; border-bottom:1px solid #26263a;
+           display:flex; gap:10px; align-items:center; flex:0 0 auto; }
+  header b { color:var(--accent); }
+  header .net { color:#8a8a99; }
+  #title { color:#cfcfe0; }
+  #status { margin-left:auto; color:#8a8a99; font-size:12px; }
+  #wrap { flex:1; display:flex; min-height:0; }
+  #sidebar { width:190px; flex:0 0 auto; background:#13131a; border-right:1px solid #26263a;
+             overflow-y:auto; padding:6px; }
+  .buf { display:flex; align-items:center; gap:6px; padding:7px 9px; border-radius:6px;
+         cursor:pointer; color:#b9b9c6; margin-bottom:2px; }
+  .buf:hover { background:#1c1c26; }
+  .buf.active { background:#241a38; color:#fff; }
+  .buf .bname { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .buf .badge { background:var(--accent); color:#fff; font-size:11px; border-radius:10px;
+                padding:0 7px; line-height:18px; }
+  #main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #log { flex:1; overflow-y:auto; padding:12px 14px; }
+  .line { margin:2px 0; white-space:pre-wrap; word-break:break-word; }
+  .dm   { color:#c9a7ff; }
+  .me   { color:var(--accent); }
+  .msg  { color:#e7e7ea; }
+  .sys  { color:#6a6a7a; font-style:italic; }
+  .nick { color:#7bd88f; }
+  .t    { color:#55556a; }
+  form  { display:flex; gap:8px; padding:10px 14px; background:#17171f; border-top:1px solid #26263a;
+          flex:0 0 auto; }
+  input { flex:1; background:#0e0e12; border:1px solid #33334a; color:#e7e7ea; border-radius:6px;
+          padding:8px; font:inherit; }
+  button { background:var(--accent); border:0; color:#fff; border-radius:6px; padding:8px 16px;
+           cursor:pointer; font:inherit; }
+  button:hover { filter:brightness(1.1); }
+  #login { position:fixed; inset:0; background:rgba(8,8,12,0.94); display:none;
+           align-items:center; justify-content:center; z-index:10; }
+  #login.show { display:flex; }
+  #login .box { background:#17171f; border:1px solid #33334a; border-radius:10px; padding:22px;
+                width:320px; display:flex; flex-direction:column; gap:10px; }
+  #login h2 { margin:0; color:var(--accent); font-size:16px; }
+  #login p { margin:0; color:#8a8a99; font-size:12px; }
+  #login .err { color:#ff8a8a; font-size:12px; min-height:14px; }
+</style>
+</head>
+<body>
+  <div id="login"><div class="box">
+    <h2>GhostBridge</h2>
+    <p>Enter the access token to connect.</p>
+    <input id="token-input" type="password" placeholder="access token" autocomplete="off">
+    <div class="err" id="login-err"></div>
+    <button id="login-btn">connect</button>
+  </div></div>
+  <header><b>GhostBridge</b> <span class="net">IRC</span> &rsaquo; <span id="title">*server*</span>
+          <span id="status">connecting...</span></header>
+  <div id="wrap">
+    <div id="sidebar"><div id="buffers"></div></div>
+    <div id="main">
+      <div id="log"></div>
+      <form id="f">
+        <input id="text" placeholder="message active buffer, or /join #chan  /query nick  /part  /msg nick text" autocomplete="off">
+        <button>send</button>
+      </form>
+    </div>
+  </div>
+<script>
+  // Server URL is derived from wherever this page is served, so nothing is hardcoded.
+  // The bridge serves this page and the WebSocket (at /ws) on the same origin.
+  const WS_URL = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/ws';
+  const SELF = ['smeck', 'smeck_'];            // nicks treated as "me" (edit if your nick differs)
+  const SERVER = '*server*';
+
+  const sidebar  = document.getElementById('buffers');
+  const logEl    = document.getElementById('log');
+  const statusEl = document.getElementById('status');
+  const titleEl  = document.getElementById('title');
+  const f        = document.getElementById('f');
+  const text     = document.getElementById('text');
+  const loginEl   = document.getElementById('login');
+  const tokenInput = document.getElementById('token-input');
+  const loginErr  = document.getElementById('login-err');
+  const loginBtn  = document.getElementById('login-btn');
+  let token = localStorage.getItem('ghostbridge_token') || '';
+
+  const esc = s => (s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  const ts  = t => new Date((t || Date.now()/1000) * 1000).toLocaleTimeString();
+
+  const buffers = {};
+  let active = SERVER;
+
+  function buf(key, kind) {
+    if (!buffers[key]) { buffers[key] = { kind: kind || 'dm', lines: [], unread: 0 }; renderSidebar(); }
+    return buffers[key];
+  }
+  function appendLine(cls, html) {
+    const d = document.createElement('div');
+    d.className = 'line ' + cls;
+    d.innerHTML = html;
+    logEl.appendChild(d);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  function renderLog() {
+    logEl.innerHTML = '';
+    (buffers[active] ? buffers[active].lines : []).forEach(l => appendLine(l.cls, l.html));
+  }
+  function addTo(key, cls, html, kind) {
+    const b = buf(key, kind);
+    b.lines.push({ cls, html });
+    if (b.lines.length > 500) b.lines.shift();
+    if (key === active) appendLine(cls, html);
+    else { b.unread++; renderSidebar(); }
+  }
+  function renderSidebar() {
+    const rank = k => k === SERVER ? 0 : (k[0] === '#' ? 1 : 2);
+    const keys = Object.keys(buffers).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+    sidebar.innerHTML = '';
+    keys.forEach(k => {
+      const b = buffers[k];
+      const el = document.createElement('div');
+      el.className = 'buf' + (k === active ? ' active' : '');
+      el.innerHTML = `<span class="bname">${esc(k)}</span>` + (b.unread ? `<span class="badge">${b.unread}</span>` : '');
+      el.onclick = () => setActive(k);
+      sidebar.appendChild(el);
+    });
+  }
+  function setActive(key) {
+    active = key;
+    if (buffers[key]) buffers[key].unread = 0;
+    titleEl.textContent = key;
+    renderSidebar();
+    renderLog();
+    text.focus();
+  }
+
+  buf(SERVER, 'server');
+  setActive(SERVER);
+
+  function route(m) {
+    if (m.type === 'backlog_start') {
+      for (const k in buffers) delete buffers[k];
+      buf(SERVER, 'server'); active = SERVER; renderSidebar(); renderLog(); return;
+    }
+    if (m.type === 'backlog_end') { renderSidebar(); return; }
+    if (m.type === 'status') {
+      const key = m.channel || SERVER;
+      addTo(key, 'sys', `<span class="t">[${ts()}]</span> ${esc(m.text)}`, m.channel ? 'channel' : 'server');
+    } else if (m.type === 'joined') {
+      buf(m.channel, 'channel');
+      addTo(m.channel, 'sys', `<span class="t">[${ts(m.ts)}]</span> * you joined ${esc(m.channel)}`, 'channel');
+      setActive(m.channel);
+    } else if (m.type === 'parted') {
+      addTo(m.channel, 'sys', `<span class="t">[${ts(m.ts)}]</span> * you left ${esc(m.channel)}`, 'channel');
+    } else if (m.type === 'invite') {
+      addTo(SERVER, 'dm', `<span class="t">[${ts(m.ts)}]</span> * <span class="nick">${esc(m.from)}</span> invited you to ${esc(m.channel)} - type <b>/join ${esc(m.channel)}</b>`, 'server');
+    } else if (m.type === 'dm') {
+      const me = SELF.includes((m.from || '').toLowerCase());
+      const key = me ? m.target : m.from;
+      addTo(key, me ? 'me' : 'dm',
+        `<span class="t">[${ts(m.ts)}]</span> <span class="nick">${esc(me ? m.target : m.from)}</span>: ${esc(m.text)}`, 'dm');
+    } else if (m.type === 'msg') {
+      const me = SELF.includes((m.from || '').toLowerCase());
+      addTo(m.target, me ? 'me' : 'msg',
+        `<span class="t">[${ts(m.ts)}]</span> <span class="nick">${esc(m.from)}</span>: ${esc(m.text)}`, 'channel');
+    }
+  }
+
+  let ws;
+  function sendAuth() {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'auth', token }));
+  }
+  function showLogin(msg) {
+    loginErr.textContent = msg || '';
+    loginEl.classList.add('show');
+    tokenInput.value = '';
+    tokenInput.focus();
+  }
+  function hideLogin() { loginEl.classList.remove('show'); }
+  loginBtn.onclick = () => {
+    const v = tokenInput.value.trim();
+    if (!v) return;
+    token = v;
+    localStorage.setItem('ghostbridge_token', token);
+    hideLogin();
+    if (ws && ws.readyState === 1) sendAuth();  // socket still open (first prompt)
+    else connect();                             // socket closed after a failure -> reconnect
+  };
+  tokenInput.addEventListener('keydown', e => { if (e.key === 'Enter') loginBtn.onclick(); });
+
+  function connect() {
+    ws = new WebSocket(WS_URL);
+    ws.onopen  = () => { statusEl.textContent = 'connected'; };
+    ws.onclose = e => {
+      if (e.code === 4001) {
+        localStorage.removeItem('ghostbridge_token'); token = '';
+        statusEl.textContent = 'auth failed';
+        showLogin('Invalid token, try again.');
+        return;
+      }
+      statusEl.textContent = 'disconnected - retrying';
+      setTimeout(connect, 2000);
+    };
+    ws.onmessage = e => {
+      const m = JSON.parse(e.data);
+      if (m.type === 'auth_required') {
+        if (token) sendAuth();
+        else showLogin('');
+        return;
+      }
+      route(m);
+    };
+  }
+  connect();
+
+  f.onsubmit = e => {
+    e.preventDefault();
+    const x = text.value;
+    if (!x || !ws || ws.readyState !== 1) return;
+    if (x[0] === '/') {
+      const sp = x.indexOf(' ');
+      const cmd = (sp < 0 ? x.slice(1) : x.slice(1, sp)).toLowerCase();
+      const arg = (sp < 0 ? '' : x.slice(sp + 1)).trim();
+      if (cmd === 'join' && arg) ws.send(JSON.stringify({ type: 'join', channel: arg }));
+      else if (cmd === 'part') { const ch = arg || active; if (ch[0] === '#') ws.send(JSON.stringify({ type: 'part', channel: ch })); }
+      else if (cmd === 'query' && arg) { buf(arg, 'dm'); setActive(arg); }
+      else if (cmd === 'msg') {
+        const s2 = arg.indexOf(' ');
+        if (s2 > 0) ws.send(JSON.stringify({ type: 'send', target: arg.slice(0, s2), text: arg.slice(s2 + 1) }));
+        else addTo(active, 'sys', 'usage: /msg &lt;nick&gt; &lt;text&gt;');
+      } else addTo(active, 'sys', 'unknown command: /' + esc(cmd));
+      text.value = '';
+      return;
+    }
+    if (active === SERVER) { addTo(SERVER, 'sys', 'pick a channel or DM first (/join #chan or /query nick)'); text.value = ''; return; }
+    ws.send(JSON.stringify({ type: 'send', target: active, text: x }));
+    text.value = '';
+  };
+</script>
+</body>
+</html>
