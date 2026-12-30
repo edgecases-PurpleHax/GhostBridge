@@ -38,6 +38,12 @@ WEB_PORT = 8766
 #     Set it via env: export GHOSTBRIDGE_AUTH_TOKEN=...
 AUTH_TOKEN = os.environ.get("GHOSTBRIDGE_AUTH_TOKEN") or None
 
+# --- allowed WebSocket origins (blocks cross-site WebSocket hijacking).
+#     None = accept any Origin (fine for local dev). For a public/proxied deploy,
+#     list the exact origin(s) the browser loads the page from, e.g.:
+#       ALLOWED_ORIGINS = ["https://bridge.example.com"]
+ALLOWED_ORIGINS = None
+
 # --- behavior ---
 RECONNECT_DELAY = 5          # seconds between reconnect attempts
 VERBOSE = True               # print raw inbound IRC lines to stdout

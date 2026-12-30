@@ -1,7 +1,6 @@
 import asyncio
 import hmac
 import json
-import mimetypes
 import time
 from collections import deque
 from pathlib import Path
@@ -13,6 +12,7 @@ from websockets.http11 import Response
 import config
 
 CLIENT_DIR = (Path(__file__).resolve().parent.parent / "client").resolve()
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 # ---------------- IRC line protocol ----------------
@@ -35,6 +35,17 @@ def parse(line):
 
 def nick_of(prefix):
     return prefix.split("!", 1)[0]
+
+
+def valid_target(s):
+    # a nick or channel name: non-empty, no whitespace/comma/control chars, no leading ':'
+    return bool(s) and not s.startswith(":") and all(
+        c not in " \r\n\0," and ord(c) >= 32 for c in s)
+
+
+def sanitize_line(line):
+    # an IRC line is a single CRLF-terminated line; strip any embedded terminators
+    return line.replace("\r", "").replace("\n", "").replace("\0", "")
 
 
 # ---------------- shared state ----------------
@@ -86,10 +97,14 @@ async def irc_connect(hub):
 
     async def sender():
         while True:
-            line = await hub.outbox.get()
+            line = sanitize_line(await hub.outbox.get())
             writer.write(f"{line}\r\n".encode("utf-8"))
             await writer.drain()
-            print(f">> {line}")
+            if config.VERBOSE:
+                shown = line
+                if shown.upper().startswith("PRIVMSG NICKSERV :IDENTIFY"):
+                    shown = "PRIVMSG NickServ :IDENTIFY ****"
+                print(f">> {shown}")
 
     send_task = asyncio.create_task(sender())
     await hub.outbox.put(f"NICK {config.NICK}")
@@ -188,18 +203,13 @@ async def handle_irc(line, hub):
 # ---------------- Web side (serves client page + WebSocket) ----------------
 
 def serve_static(path):
+    # Fixed map only: no user-controlled path ever reaches the filesystem.
     p = path.split("?", 1)[0]
-    if p == "/":
-        p = "/index.html"
-    target = (CLIENT_DIR / p.lstrip("/")).resolve()
-    try:
-        target.relative_to(CLIENT_DIR)
-    except ValueError:
-        return 404, "Not Found", b"not found\n", "text/plain"
-    if not target.is_file():
-        return 404, "Not Found", b"not found\n", "text/plain"
-    ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-    return 200, "OK", target.read_bytes(), ctype
+    if p in ("/", "/index.html"):
+        f = CLIENT_DIR / "index.html"
+        if f.is_file():
+            return 200, "OK", f.read_bytes(), "text/html; charset=utf-8"
+    return 404, "Not Found", b"not found\n", "text/plain"
 
 
 def process_request(connection, request):
@@ -257,7 +267,7 @@ async def ws_handler(ws, hub):
             if kind == "send":
                 target = str(data.get("target", "")).strip()
                 text = str(data.get("text", ""))
-                if target and text:
+                if valid_target(target) and text:
                     await hub.outbox.put(f"PRIVMSG {target} :{text}")
                     await hub.broadcast({
                         "type": "msg" if target.startswith("#") else "dm",
@@ -268,11 +278,11 @@ async def ws_handler(ws, hub):
                     })
             elif kind == "join":
                 ch = str(data.get("channel", "")).strip()
-                if ch:
+                if valid_target(ch):
                     await hub.outbox.put(f"JOIN {ch}")
             elif kind == "part":
                 ch = str(data.get("channel", "")).strip()
-                if ch:
+                if valid_target(ch):
                     await hub.outbox.put(f"PART {ch}")
     finally:
         hub.clients.discard(ws)
@@ -281,18 +291,23 @@ async def ws_handler(ws, hub):
 
 async def main():
     hub = Hub()
-    if not config.AUTH_TOKEN:
-        if config.WEB_HOST not in ("127.0.0.1", "localhost", "::1"):
-            print("[WARN] AUTH_TOKEN is NOT set and WEB_HOST is not local -- the WebSocket is OPEN "
-                  "to the network. Set GHOSTBRIDGE_AUTH_TOKEN before exposing this.")
-        else:
-            print(f"[info] AUTH_TOKEN not set (local dev); WebSocket is unauthenticated on {config.WEB_HOST}")
-    else:
+
+    if not config.AUTH_TOKEN and config.WEB_HOST not in _LOCAL_HOSTS:
+        print(f"[FATAL] WEB_HOST is {config.WEB_HOST} (not local) but GHOSTBRIDGE_AUTH_TOKEN is "
+              "not set. Refusing to expose an unauthenticated WebSocket. Set the token and retry.")
+        return
+    if config.AUTH_TOKEN:
         print("[info] WebSocket auth is ON (shared token required)")
+    else:
+        print(f"[info] AUTH_TOKEN not set (local dev); WebSocket is unauthenticated on {config.WEB_HOST}")
+
+    origins = getattr(config, "ALLOWED_ORIGINS", None)
+    if origins:
+        print(f"[info] Origin allowlist: {origins}")
 
     handler = lambda *a: ws_handler(a[0], hub)
     async with websockets.serve(handler, config.WEB_HOST, config.WEB_PORT,
-                                process_request=process_request):
+                                process_request=process_request, origins=origins):
         print(f"[web] serving client + ws on http://{config.WEB_HOST}:{config.WEB_PORT}  (ws at /ws)")
         await irc_task(hub)
 

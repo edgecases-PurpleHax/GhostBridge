@@ -36,10 +36,13 @@ async def connect_once(outbox):
 
     async def sender():
         while True:
-            line = await outbox.get()
+            line = (await outbox.get()).replace("\r", "").replace("\n", "").replace("\0", "")
             writer.write(f"{line}\r\n".encode("utf-8"))
             await writer.drain()
-            print(f">> {line}")
+            if config.VERBOSE:
+                shown = "PRIVMSG NickServ :IDENTIFY ****" \
+                    if line.upper().startswith("PRIVMSG NICKSERV :IDENTIFY") else line
+                print(f">> {shown}")
 
     send_task = asyncio.create_task(sender())
     await outbox.put(f"NICK {config.NICK}")
